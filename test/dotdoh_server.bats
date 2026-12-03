@@ -889,3 +889,86 @@ setup_file() {
   echo "dnsmasq TCP workers: before=${before} after=${after}"
   [[ "$after" -le "$((before + 2))" ]]
 }
+
+@test "dotdoh-server: DoQ binds UDP port 853 again after a certificate change while a TCP worker is alive" {
+  # dnsmasq forks a worker for every TCP DNS connection. If the worker keeps a
+  # copy of the DoQ sockets, rebinding them after a certificate change fails
+  local log_off holder i
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  log_off=$(stat -c%s /var/log/pihole/FTL.log)
+  python3 -c 'import socket, struct, time
+c = socket.create_connection(("127.0.0.1", 53), timeout=5)
+q = struct.pack("!HHHHHH", 1, 0x100, 1, 0, 0, 0) + b"\x02pi\x04hole\x00" + struct.pack("!HH", 1, 1)
+c.sendall(struct.pack("!H", len(q)) + q); c.recv(4096); time.sleep(120)' &
+  holder=$!
+  sleep 1
+  touch /etc/pihole/test.pem
+  # The DoQ server checks the certificate once a minute
+  for i in $(seq 1 75); do
+    tail -c +"$((log_off + 1))" /var/log/pihole/FTL.log | grep -q -E "reloaded DoQ certificate|DoQ could not rebind" && break
+    sleep 1
+  done
+  kill "$holder"
+  run bash -c "tail -c +$((log_off + 1)) /var/log/pihole/FTL.log | grep -E 'DoQ'"
+  printf "%s\n" "${lines[@]}"
+  assert_output --partial "reloaded DoQ certificate"
+  refute_output --partial "could not rebind"
+  run python3 test/dotdoh_query.py doq 127.0.0.1 853 "$DOMAIN" "$CLIENT" "$EXPECT_IP"
+  assert_output "OK"
+}
+
+# Serve slow.ftl on port 5556, answering after 1.5 s and logging each name to $1.
+# Waits for an earlier server on the port to go away, exits after 40 s at most
+slow_upstream() {
+  local ready i
+  ready="${BATS_FILE_TMPDIR}/slow_upstream.$$.$RANDOM"
+  python3 test/dotdoh_query.py slowdns 5556 1500 "$ready" 40 "$1" >/dev/null 2>&1 3>&- &
+  for i in $(seq 1 300); do [[ -f "$ready" ]] && break; sleep 0.1; done
+}
+
+@test "dotdoh-server: DoH3 backlogs from several clients do not hold up another" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  local slow elapsed
+  # Five clients with six slow names each keep all four resolvers busy for 11 s.
+  # Taking turns, the client after them waits two rounds of 1.5 s at most
+  slow_upstream "${BATS_FILE_TMPDIR}/fair.log"
+  slow=$!
+  run python3 test/dotdoh_query.py doh3fair 127.0.0.1 443 fair.slow.ftl 5 6 "$DOMAIN"
+  kill "$slow"
+  echo "$output"
+  [[ "$output" =~ ^last\ client\ 200\ after\ ([0-9]+)\.[0-9]+\ s,\ the\ others\ 30/30 ]]
+  elapsed="${BASH_REMATCH[1]}"
+  [[ "$elapsed" -lt 5 ]]
+}
+
+@test "dotdoh-server: DoH3 requests are not resolved once their connection is closed" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  local slow log count
+  # Twelve slow names take three rounds of the four resolvers, only the first
+  # starts before the client goes away
+  log="${BATS_FILE_TMPDIR}/closed.log"
+  slow_upstream "$log"
+  slow=$!
+  run python3 test/dotdoh_query.py doh3abandon 127.0.0.1 443 closed.slow.ftl 12 close 3.5
+  kill "$slow"
+  assert_output "OK"
+  # Count names, dnsmasq may send a query upstream more than once
+  count=$(sort -u "$log" | grep -c "closed.slow.ftl")
+  echo "upstream got ${count} of 12"
+  [[ "$count" -le 4 ]]
+}
+
+@test "dotdoh-server: cancelled DoH3 requests are not resolved" {
+  python3 -c 'import aioquic' 2>/dev/null || skip "aioquic not installed"
+  local slow log count
+  log="${BATS_FILE_TMPDIR}/cancelled.log"
+  slow_upstream "$log"
+  slow=$!
+  run python3 test/dotdoh_query.py doh3abandon 127.0.0.1 443 cancelled.slow.ftl 12 reset 3.5
+  kill "$slow"
+  assert_output "OK"
+  # Count names, dnsmasq may send a query upstream more than once
+  count=$(sort -u "$log" | grep -c "cancelled.slow.ftl")
+  echo "upstream got ${count} of 12"
+  [[ "$count" -le 4 ]]
+}

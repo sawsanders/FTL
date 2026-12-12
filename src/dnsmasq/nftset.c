@@ -25,11 +25,7 @@
 #include <arpa/inet.h>
 
 static struct nft_ctx *ctx = NULL;
-/* Delete-then-add refreshes an element's timeout. The leading add lets the
-   delete succeed when the element is not present. */
-static const char *cmd_add = "add element %s { %s }\n"
-                             "delete element %s { %s }\n"
-                             "add element %s { %s }";
+static const char *cmd_add = "add element %s { %s }";
 static const char *cmd_del = "delete element %s { %s }";
 
 void nftset_init()
@@ -42,17 +38,9 @@ void nftset_init()
   nft_ctx_buffer_error(ctx);
 }
 
-static int nftset_format(char *buf, size_t sz, const char *setname,
-			 const char *addr, int remove)
-{
-  if (remove)
-    return snprintf(buf, sz, cmd_del, setname, addr);
-
-  return snprintf(buf, sz, cmd_add, setname, addr, setname, addr, setname, addr);
-}
-
 int add_to_nftset(const char *setname, const union all_addr *ipaddr, int flags, int remove)
 {
+  const char *cmd = remove ? cmd_del : cmd_add;
   int ret, af = (flags & F_IPV4) ? AF_INET : AF_INET6;
   size_t new_sz;
   char *err_str, *new, *nl;
@@ -74,10 +62,10 @@ int add_to_nftset(const char *setname, const union all_addr *ipaddr, int flags, 
     }
   
   if (cmd_buf_sz == 0)
-    new_sz = 400; /* initial allocation */
+    new_sz = 150; /* initial allocation */
   else
-    new_sz = nftset_format(cmd_buf, cmd_buf_sz, setname, daemon->addrbuff, remove);
-
+    new_sz = snprintf(cmd_buf, cmd_buf_sz, cmd, setname, daemon->addrbuff);
+  
   if (new_sz > cmd_buf_sz)
     {
       if (!(new = whine_malloc(new_sz + 10)))
@@ -87,7 +75,7 @@ int add_to_nftset(const char *setname, const union all_addr *ipaddr, int flags, 
 	free(cmd_buf);
       cmd_buf = new;
       cmd_buf_sz = new_sz + 10;
-      nftset_format(cmd_buf, cmd_buf_sz, setname, daemon->addrbuff, remove);
+      snprintf(cmd_buf, cmd_buf_sz, cmd, setname, daemon->addrbuff);
     }
 
   ret = nft_run_cmd_from_buffer(ctx, cmd_buf);

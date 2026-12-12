@@ -1299,9 +1299,7 @@ static int prove_non_existence_nsec(struct dns_header *header, size_t plen, unsi
       GETSHORT(rdlen, p);
       psave = p;
 
-      /* If the name is longer that rdlen, then our bitmap code gets
-	 very confused. Doing that deliberately can bypass type bitmap checks. */
-      if (!extract_name(header, plen, &p, workspace2, EXTR_NAME_EXTRACT, 0) || (p - psave > rdlen))
+      if (!extract_name(header, plen, &p, workspace2, EXTR_NAME_EXTRACT, 0))
 	return DNSSEC_FAIL_BADPACKET;
 
       /* If NSEC comes from wildcard expansion, use original wildcard

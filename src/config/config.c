@@ -319,6 +319,7 @@ void duplicate_config(struct config *dst, struct config *src)
 			case CONF_ENUM_LISTENING_MODE:
 			case CONF_ENUM_WEB_THEME:
 			case CONF_ENUM_TEMP_UNIT:
+			case CONF_ENUM_TLS_VERSION:
 			case CONF_ENUM_BLOCKING_EDNS_MODE:
 			case CONF_STRUCT_IN_ADDR:
 			case CONF_STRUCT_IN6_ADDR:
@@ -357,6 +358,7 @@ bool compare_config_item(const enum conf_type t, const union conf_value *val1, c
 		case CONF_ENUM_LISTENING_MODE:
 		case CONF_ENUM_WEB_THEME:
 		case CONF_ENUM_TEMP_UNIT:
+		case CONF_ENUM_TLS_VERSION:
 		case CONF_ENUM_BLOCKING_EDNS_MODE:
 		case CONF_STRUCT_IN_ADDR:
 		case CONF_STRUCT_IN6_ADDR:
@@ -413,6 +415,7 @@ void free_config(struct config *conf, const bool terminating)
 			case CONF_ENUM_LISTENING_MODE:
 			case CONF_ENUM_WEB_THEME:
 			case CONF_ENUM_TEMP_UNIT:
+			case CONF_ENUM_TLS_VERSION:
 			case CONF_ENUM_BLOCKING_EDNS_MODE:
 			case CONF_STRUCT_IN_ADDR:
 			case CONF_STRUCT_IN6_ADDR:
@@ -1217,6 +1220,29 @@ void initConfig(struct config *conf)
 	conf->webserver.tls.cert.d.s = (char*)(PIHOLE_INSTALL_DIR "/tls.pem");
 	conf->webserver.tls.cert.c = validate_filepath_empty;
 
+	conf->webserver.tls.minVersion.k = "webserver.tls.minVersion";
+	conf->webserver.tls.minVersion.h = "Lowest TLS version accepted for HTTPS and DNS-over-TLS.\n\n HTTP/3 and DNS-over-QUIC always use TLS 1.3.";
+	{
+		struct enum_options tls_version[] =
+		{
+			{ "1.2", "Accept TLS 1.2 and TLS 1.3." },
+			{ "1.3", "Accept TLS 1.3 only, older clients cannot connect." },
+		};
+		CONFIG_ADD_ENUM_OPTIONS(conf->webserver.tls.minVersion.a, tls_version);
+	}
+	conf->webserver.tls.minVersion.f = FLAG_RESTART_FTL;
+	conf->webserver.tls.minVersion.t = CONF_ENUM_TLS_VERSION;
+	conf->webserver.tls.minVersion.d.tls_version = TLS_VERSION_1_2;
+	conf->webserver.tls.minVersion.c = validate_stub; // Only type-based checking
+
+	conf->webserver.tls.groups.k = "webserver.tls.groups";
+	conf->webserver.tls.groups.h = "Key exchange groups offered for HTTPS, HTTP/3, DNS-over-TLS and DNS-over-QUIC.\n\n Separate names with colons, e.g., \"X25519MLKEM768:secp384r1\". Post-quantum groups such as X25519MLKEM768 work with TLS 1.3 clients only.";
+	conf->webserver.tls.groups.a = cJSON_CreateStringReference("An OpenSSL group list, or empty for the OpenSSL defaults");
+	conf->webserver.tls.groups.f = FLAG_RESTART_FTL;
+	conf->webserver.tls.groups.t = CONF_STRING;
+	conf->webserver.tls.groups.d.s = (char*)"";
+	conf->webserver.tls.groups.c = validate_tls_groups;
+
 	// sub-struct paths
 	conf->webserver.paths.webroot.k = "webserver.paths.webroot";
 	conf->webserver.paths.webroot.h = "Server root on the host.\n\n Every file below this directory can be requested over the network once webserver.serve_all is enabled, so it cannot be \"/\" or any other directory containing \""CONFIG_DIR"\".\n\n Relocating the document root decides which files the web server serves, so it cannot be set through the API. Set it in "GLOBALTOMLPATH", through an environment variable, or with \"pihole-FTL --config\" - all of which require access to the host.";
@@ -1927,10 +1953,43 @@ bool validate_config(struct config *conf, const bool reset, char err[VALIDATOR_E
 	for(unsigned int i = 0; i < CONFIG_ELEMENTS; i++)
 	{
 		struct conf_item *conf_item = get_conf_item(conf, i);
+
+		char valerr[VALIDATOR_ERRBUF_LEN] = { 0 };
+
+		// Enforce the vendored tomlc17 parser's hard array size limit before
+		// validating the contents. Oversized arrays cannot be parsed back from
+		// pihole.toml and would break the next config reload.
+		if(config_array_too_large(conf_item, valerr))
+		{
+			if(!reset)
+			{
+				if(err != NULL)
+					snprintf(err, VALIDATOR_ERRBUF_LEN, "%s", valerr);
+				return false;
+			}
+
+			const int total = cJSON_GetArraySize(conf_item->v.json);
+			cJSON *item = cJSON_GetArrayItem(conf_item->v.json, CONF_ARRAY_MAX);
+			unsigned int dropped = 0u;
+			while(item != NULL)
+			{
+				cJSON *next = item->next;
+				cJSON_Delete(cJSON_DetachItemViaPointer(conf_item->v.json, item));
+				item = next;
+				dropped++;
+			}
+			log_err("Invalid value: %s: array too large (%d entries, limit %d)",
+			        conf_item->k, total, CONF_ARRAY_MAX);
+			log_err("----> %s has been truncated to the first %d entries (dropped %u)",
+			        conf_item->k, CONF_ARRAY_MAX, dropped);
+
+			// Fall through to validate the remaining entries below
+			valerr[0] = '\0';
+		}
+
 		if(conf_item->c == NULL)
 			continue;
 
-		char valerr[VALIDATOR_ERRBUF_LEN] = { 0 };
 		if(conf_item->c(&conf_item->v, conf_item->k, valerr))
 			continue;
 
@@ -2287,6 +2346,7 @@ const char * __attribute__ ((const)) get_conf_type_str(const enum conf_type type
 		case CONF_ENUM_LISTENING_MODE:
 		case CONF_ENUM_WEB_THEME:
 		case CONF_ENUM_TEMP_UNIT:
+		case CONF_ENUM_TLS_VERSION:
 		case CONF_ENUM_BLOCKING_EDNS_MODE:
 			return "enum (string)";
 		case CONF_ENUM_PRIVACY_LEVEL:

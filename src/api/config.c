@@ -187,6 +187,8 @@ cJSON *addJSONConfValue(const enum conf_type conf_type, union conf_value *val)
 			return cJSON_CreateStringReference(get_web_theme_str(val->web_theme));
 		case CONF_ENUM_TEMP_UNIT:
 			return cJSON_CreateStringReference(get_temp_unit_str(val->temp_unit));
+		case CONF_ENUM_TLS_VERSION:
+			return cJSON_CreateStringReference(get_tls_version_str(val->tls_version));
 		case CONF_ENUM_BLOCKING_EDNS_MODE:
 			return cJSON_CreateStringReference(get_edns_mode_str(val->edns_mode));
 		case CONF_STRUCT_IN_ADDR:
@@ -438,6 +440,19 @@ static const char *getJSONvalue(struct conf_item *conf_item, cJSON *elem, struct
 			// Set item
 			conf_item->v.temp_unit = temp_unit;
 			log_web_debug(DEBUG_CONFIG, "%s = %d", conf_item->k, conf_item->v.temp_unit);
+			break;
+		}
+		case CONF_ENUM_TLS_VERSION:
+		{
+			// Check type
+			if(!cJSON_IsString(elem))
+				return "not of type string";
+			const int tls_version = get_tls_version_val(elem->valuestring);
+			if(tls_version == -1)
+				return "invalid option";
+			// Set item
+			conf_item->v.tls_version = tls_version;
+			log_web_debug(DEBUG_CONFIG, "%s = %d", conf_item->k, conf_item->v.tls_version);
 			break;
 		}
 		case CONF_ENUM_BLOCKING_EDNS_MODE:
@@ -907,9 +922,18 @@ static int api_config_patch(struct ftl_conn *api, bool *send_config)
 
 		// If we reach this point, a valid setting was found and changed
 
-		// Validate new value (if validation function is defined)
 		char errbuf[VALIDATOR_ERRBUF_LEN] = { 0 };
-		if(!conf_item->c(&new_item->v, new_item->k, errbuf))
+		if(config_array_too_large(new_item, errbuf))
+		{
+			free_config(&newconf, false);
+			return send_json_error(api, 400,
+			                       "bad_request",
+			                       "Config item validation failed",
+			                       errbuf);
+		}
+
+		// Validate new value (if validation function is defined)
+		if(!conf_item->c(&new_item->v, conf_item->k, errbuf))
 		{
 			free_config(&newconf, false);
 			return send_json_error(api, 400,
@@ -1221,6 +1245,15 @@ static int api_config_put_delete(struct ftl_conn *api)
 		if(api->method == HTTP_PUT)
 		{
 			char errbuf[VALIDATOR_ERRBUF_LEN] = { 0 };
+			if(config_array_too_large(new_item, errbuf))
+			{
+				free_config(&newconf, false);
+				free_config_path(requested_path);
+				return send_json_error(api, 400,
+				                       "bad_request",
+				                       "Invalid value",
+				                       errbuf);
+			}
 			if(!new_item->c(&new_item->v, new_item->k, errbuf))
 			{
 				free_config(&newconf, false);

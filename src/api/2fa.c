@@ -13,7 +13,7 @@
 #include "webserver/json_macros.h"
 #include "log.h"
 #include "config/config.h"
-// generate_password()
+// generate_password(), count_password_attempt()
 #include "config/password.h"
 // lock_shm(), unlock_shm()
 #include "shmem.h"
@@ -204,6 +204,17 @@ static bool encode_uint8_t_array_to_base32(const uint8_t *in, const size_t in_le
 		base32[i] = b32[(uint8_t)base32[i]];
 
 	return true;
+}
+
+// Whether a second factor is configured. replace_config() frees the secret
+// under the SHM lock
+bool totp_is_set(void)
+{
+	lock_shm();
+	const char *secret = config.webserver.api.totp_secret.v.s;
+	const bool set = secret != NULL && secret[0] != '\0';
+	unlock_shm();
+	return set;
 }
 
 // Copy the TOTP secret from the config to the provided buffer, ensuring thread
@@ -443,7 +454,9 @@ int generateTOTP(struct ftl_conn *api)
 	// Create JSON object
 	cJSON *tjson = cJSON_CreateObject();
 	JSON_REF_STR_IN_OBJECT(tjson, "type", "totp");
-	JSON_COPY_STR_TO_OBJECT(tjson, "account", config.webserver.domain.v.s);
+	char *account = copy_config_string(&config.webserver.domain);
+	cJSON_AddStringToObject(tjson, "account", account != NULL ? account : "");
+	free(account);
 	JSON_REF_STR_IN_OBJECT(tjson, "issuer", "Pi-hole%20API");
 	JSON_REF_STR_IN_OBJECT(tjson, "algorithm", "SHA1");
 	JSON_ADD_NUMBER_TO_OBJECT(tjson, "digits", RFC6238_DIGITS);
@@ -471,6 +484,25 @@ int generateTOTP(struct ftl_conn *api)
 
 int generateAppPw(struct ftl_conn *api)
 {
+	// An app session that may not change the settings could not use it
+	if(api->session.used && api->session.app && !config.webserver.api.app_sudo.v.b)
+	{
+		return send_json_error(api, 403,
+		                       "forbidden",
+		                       "Unable to create an app password",
+		                       "App sessions without webserver.api.app_sudo cannot create app passwords");
+	}
+
+	// Generating takes two expensive hashes, so it counts against the
+	// limit of login attempts per second
+	if(!count_password_attempt())
+	{
+		return send_json_error(api, 429,
+		                       "rate_limiting",
+		                       "Rate-limiting app password requests",
+		                       NULL);
+	}
+
 	// Generate and set app password
 	char *password = NULL, *pwhash = NULL;
 	if(!generate_password(&password, &pwhash))
